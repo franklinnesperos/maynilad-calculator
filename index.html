@@ -8,7 +8,9 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-        import { getFirestore, doc, getDoc, setDoc, collection, addDoc, getDocs, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import {
+            getFirestore, doc, setDoc, collection, addDoc, getDocs, query, orderBy, limit, onSnapshot
+        } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyD8kZ7TJ8_8h2kZ82HaXU4LHTpfzMzy23g",
@@ -23,8 +25,23 @@
         const db = getFirestore(app);
 
         const SERVICE_ADDRESS = "1066 CATTLEYA ST BO SAN JOSE BRGY 187 TALA CALOOCAN";
+        const MAX_ACTIVE_CYCLES = 3;
+
+        const DEFAULT_READINGS = {
+            rate: 50,
+            mainPrev: "00000.994",
+            prevA: "0209.800",
+            prevB: "00000.000",
+            prevC: "00000.000",
+            mainPres: "00000.000",
+            presA: "00000.000",
+            presB: "00000.000",
+            presC: "00000.000"
+        };
 
         let calculatedData = {};
+        let recentCalculationsStack = [];
+        let selectedCycleIndex = -1;
         let paymentHistoryByKey = { A: [], B: [], Edna: [] };
         let activeInput = null;
         let isRateInput = false;
@@ -34,48 +51,167 @@
         const CORRECT_PIN = "082707";
         let pinTargetAction = "reset";
 
-        window.onload = async function() {
+        window.onload = function() {
             const todayStr = new Date().toISOString().slice(0, 10);
             const payDateInput = document.getElementById('payDateInput');
             if (payDateInput && !payDateInput.value) {
                 payDateInput.value = todayStr;
             }
-            await loadCloudReadings();
-            await loadPaymentHistoryFromCloud();
+            startCloudRealtimeSync();
         };
 
-        async function loadCloudReadings() {
-            try {
-                const docRef = doc(db, "water_system", "current_readings");
-                const docSnap = await getDoc(docRef);
-
-                if (docSnap.exists()) {
-                    let data = docSnap.data();
-                    setInputValue('mainPrev', data.mainPrev || "00000.994");
-                    setInputValue('prevA', data.prevA || "0209.800");
-                    setInputValue('prevB', data.prevB || "00000.000");
-                    setInputValue('prevC', data.prevC || "00000.000");
-
-                    ['mainPres', 'presA', 'presB', 'presC'].forEach(id => setInputValue(id, "00000.000"));
-                    document.getElementById('syncStatus').innerText = "✔ Nakakonekta sa Cloud (Real-time Sync Active)";
-                } else {
-                    setInputValue('mainPrev', "00000.994");
-                    setInputValue('prevA', "0209.800");
-                    setInputValue('prevB', "00000.000");
-                    setInputValue('prevC', "00000.000");
-                    document.getElementById('syncStatus').innerText = "✔ Handa na sa Cloud Database";
-                }
-            } catch (error) {
-                console.error("Error loading cloud data:", error);
-                document.getElementById('syncStatus').innerText = "⚠ May problema sa koneksyon sa Cloud.";
+        function applyInputsFromSnapshot(data) {
+            const d = data || {};
+            if (d.rate !== undefined && (!activeInput || activeInput.id !== 'ratePerCuMInput')) {
+                document.getElementById('ratePerCuMInput').value = d.rate;
             }
+            const fieldMap = {
+                mainPrev: d.mainPrev || DEFAULT_READINGS.mainPrev,
+                prevA: d.prevA || DEFAULT_READINGS.prevA,
+                prevB: d.prevB || DEFAULT_READINGS.prevB,
+                prevC: d.prevC || DEFAULT_READINGS.prevC,
+                mainPres: d.mainPres || DEFAULT_READINGS.mainPres,
+                presA: d.presA || DEFAULT_READINGS.presA,
+                presB: d.presB || DEFAULT_READINGS.presB,
+                presC: d.presC || DEFAULT_READINGS.presC
+            };
+            Object.keys(fieldMap).forEach((id) => {
+                if (!activeInput || activeInput.id !== id) {
+                    setInputValue(id, fieldMap[id]);
+                }
+            });
         }
 
-        async function loadPaymentHistoryFromCloud() {
-            const statusEl = document.getElementById('paymentRecordStatus');
-            const listEl = document.getElementById('savedPaymentsPreview');
-            try {
-                const snap = await getDocs(collection(db, "payment_records"));
+        function renderCycleTabs() {
+            const bar = document.getElementById('cycleTabsBar');
+            if (!bar) return;
+
+            if (!recentCalculationsStack.length) {
+                bar.style.display = 'none';
+                bar.innerHTML = "";
+                return;
+            }
+
+            bar.style.display = 'flex';
+            let buttonsHtml = `<span style="font-size:12px; font-weight:bold; color:#495057;">Active Readings/Receipts (Max 3):</span>`;
+            recentCalculationsStack.forEach((entry, idx) => {
+                const isActive = idx === selectedCycleIndex;
+                const label = entry.cycleLabel || `Reading #${idx + 1}`;
+                buttonsHtml += `
+                    <button type="button" class="cycle-tab-btn ${isActive ? 'active' : ''}" onclick="selectCycleSnapshot(${idx})">
+                        ${label}
+                    </button>
+                `;
+            });
+            bar.innerHTML = buttonsHtml;
+        }
+
+        window.selectCycleSnapshot = function(idx) {
+            if (idx < 0 || idx >= recentCalculationsStack.length) return;
+            selectedCycleIndex = idx;
+            const chosen = recentCalculationsStack[idx];
+            renderCycleTabs();
+            renderCalculationResultUI(chosen.calcData);
+        };
+
+        function renderCalculationResultUI(calcObj) {
+            if (!calcObj || !calcObj.A || !calcObj.B || !calcObj.Edna) {
+                document.getElementById('resultBox').style.display = 'none';
+                return;
+            }
+
+            calculatedData = calcObj;
+
+            const rateVal = Number(calcObj.rate || 50);
+            document.getElementById('displayRate').innerText = "₱" + rateVal.toFixed(2);
+            if (calcObj.mainTotalBill !== undefined) {
+                document.getElementById('totalBill').value = Number(calcObj.mainTotalBill).toFixed(2);
+            }
+
+            let html = `
+                <tr>
+                    <td><strong>Agnes</strong></td>
+                    <td>${Number(calcObj.A.cum).toFixed(3)} cu.m.</td>
+                    <td><strong>₱${Number(calcObj.A.total).toFixed(2)}</strong></td>
+                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('A')">Save Receipt (.PNG)</button></td>
+                </tr>
+                <tr>
+                    <td><strong>Ate Beth</strong></td>
+                    <td>${Number(calcObj.B.cum).toFixed(3)} cu.m.</td>
+                    <td><strong>₱${Number(calcObj.B.total).toFixed(2)}</strong></td>
+                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('B')">Save Receipt (.PNG)</button></td>
+                </tr>
+                <tr style="background-color: #e2f0d9;">
+                    <td><strong>Edna Alvarez</strong></td>
+                    <td><strong>${Number(calcObj.Edna.cum).toFixed(3)} cu.m.</strong></td>
+                    <td><strong>₱${Number(calcObj.Edna.total).toFixed(2)}</strong></td>
+                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('Edna')">Save Receipt (.PNG)</button></td>
+                </tr>
+            `;
+
+            document.getElementById('tableBody').innerHTML = html;
+            document.getElementById('resultBox').style.display = 'block';
+        }
+
+        function startCloudRealtimeSync() {
+            const docRef = doc(db, "water_system", "current_readings");
+
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    let data = docSnap.data();
+                    applyInputsFromSnapshot(data);
+
+                    if (Array.isArray(data.recentCalculations) && data.recentCalculations.length > 0) {
+                        recentCalculationsStack = data.recentCalculations.slice(-MAX_ACTIVE_CYCLES);
+                        if (selectedCycleIndex < 0 || selectedCycleIndex >= recentCalculationsStack.length) {
+                            selectedCycleIndex = recentCalculationsStack.length - 1;
+                        }
+                        renderCycleTabs();
+                        renderCalculationResultUI(recentCalculationsStack[selectedCycleIndex].calcData);
+                    } else if (data.lastCalculation && data.lastCalculation.A && data.lastCalculation.B && data.lastCalculation.Edna) {
+                        recentCalculationsStack = [{
+                            cycleLabel: "Cycle 1",
+                            calcData: data.lastCalculation,
+                            inputsSnapshot: {
+                                rate: data.rate || DEFAULT_READINGS.rate,
+                                mainPrev: data.mainPrev || DEFAULT_READINGS.mainPrev,
+                                prevA: data.prevA || DEFAULT_READINGS.prevA,
+                                prevB: data.prevB || DEFAULT_READINGS.prevB,
+                                prevC: data.prevC || DEFAULT_READINGS.prevC,
+                                mainPres: data.mainPres || DEFAULT_READINGS.mainPres,
+                                presA: data.presA || DEFAULT_READINGS.presA,
+                                presB: data.presB || DEFAULT_READINGS.presB,
+                                presC: data.presC || DEFAULT_READINGS.presC
+                            }
+                        }];
+                        selectedCycleIndex = 0;
+                        renderCycleTabs();
+                        renderCalculationResultUI(data.lastCalculation);
+                    } else {
+                        recentCalculationsStack = [];
+                        selectedCycleIndex = -1;
+                        calculatedData = {};
+                        renderCycleTabs();
+                        document.getElementById('totalBill').value = "";
+                        document.getElementById('resultBox').style.display = 'none';
+                    }
+
+                    document.getElementById('syncStatus').innerText = "✔ Nakakonekta sa Cloud (Real-time Multi-Device Sync Active)";
+                } else {
+                    applyInputsFromSnapshot(DEFAULT_READINGS);
+                    recentCalculationsStack = [];
+                    selectedCycleIndex = -1;
+                    renderCycleTabs();
+                    document.getElementById('syncStatus').innerText = "✔ Handa na sa Cloud Database";
+                }
+            }, (error) => {
+                console.error("Error syncing cloud data:", error);
+                document.getElementById('syncStatus').innerText = "⚠ May problema sa koneksyon sa Cloud.";
+            });
+
+            onSnapshot(collection(db, "payment_records"), (snap) => {
+                const statusEl = document.getElementById('paymentRecordStatus');
+                const listEl = document.getElementById('savedPaymentsPreview');
                 paymentHistoryByKey = { A: [], B: [], Edna: [] };
 
                 snap.forEach((docSnap) => {
@@ -90,12 +226,16 @@
                 });
 
                 renderSavedPaymentsPreview(listEl);
-            } catch (error) {
-                console.error("Error loading payment history:", error);
+                if (statusEl && statusEl.innerText.startsWith("⚠")) {
+                    statusEl.innerText = "";
+                }
+            }, (error) => {
+                console.error("Error syncing payment history:", error);
+                const statusEl = document.getElementById('paymentRecordStatus');
                 if (statusEl) {
                     statusEl.innerHTML = `⚠ Hindi ma-load ang Payment History: <strong>${error.message}</strong>`;
                 }
-            }
+            });
         }
 
         function renderSavedPaymentsPreview(listEl) {
@@ -147,7 +287,7 @@
             const personNames = {
                 A: "Agnes",
                 B: "Ate Beth",
-                Edna: "Ate Edna"
+                Edna: "Edna Alvarez"
             };
 
             const orNumber = generateReceiptNumber(personKey);
@@ -165,10 +305,6 @@
 
             try {
                 await addDoc(collection(db, "payment_records"), recordObj);
-                if (!paymentHistoryByKey[personKey]) paymentHistoryByKey[personKey] = [];
-                paymentHistoryByKey[personKey].unshift(recordObj);
-
-                renderSavedPaymentsPreview(document.getElementById('savedPaymentsPreview'));
                 document.getElementById('payAmountInput').value = "";
                 statusEl.innerHTML = `✔ Na-save na ang bayad para kay <strong>${recordObj.accountName}</strong> | Auto OR#: <strong>${orNumber}</strong> (${payDate} - ₱${payAmount.toFixed(2)}).`;
             } catch (error) {
@@ -266,27 +402,32 @@
 
         window.computeBill = async function() {
             closeKeypad();
-            await loadPaymentHistoryFromCloud();
 
             let rate = parseFloat(document.getElementById('ratePerCuMInput').value) || 50;
 
             let mainPrev = parseMeter(document.getElementById('mainPrev').value);
             let mainPres = parseMeter(document.getElementById('mainPres').value);
             let mainTotalCuM = mainPres - mainPrev;
+            if (mainTotalCuM < 0) mainTotalCuM = 0;
 
             let prevA = parseMeter(document.getElementById('prevA').value);
             let presA = parseMeter(document.getElementById('presA').value);
             let cuMA = presA - prevA;
+            if (cuMA < 0) cuMA = 0;
 
             let prevB = parseMeter(document.getElementById('prevB').value);
             let presB = parseMeter(document.getElementById('presB').value);
-            let cuMB_gross = presB - prevB;
 
             let prevC = parseMeter(document.getElementById('prevC').value);
             let presC = parseMeter(document.getElementById('presC').value);
             let cuMC = presC - prevC;
+            if (cuMC < 0) cuMC = 0;
 
-            let netB = cuMB_gross - cuMC;
+            // Bagong system para kay Ate Beth (Sub-meter B):
+            // Ibinabawas ang present reading ng Sub-meter C sa present reading ng Sub-meter B (presB - presC)
+            // at HINDI ibinabawas ang previous reading ng Sub-meter B sa present reading niya.
+            // Ang aktwal na sub-meter readings (prevB at presB) ang nakalagay sa resibo.
+            let netB = presB - presC;
             if (netB < 0) netB = 0;
 
             let mainDirect = mainTotalCuM - (cuMA + netB + cuMC);
@@ -297,6 +438,7 @@
             let payA = cuMA * rate;
             let payB = netB * rate;
             let payEdna = totalEdnaCuM * rate;
+            let mainTotalBill = mainTotalCuM * rate;
 
             let formattedMainPrev = formatMeter(mainPrev);
             let formattedMainPres = formatMeter(mainPres);
@@ -307,19 +449,73 @@
             let formattedPrevC = formatMeter(prevC);
             let formattedPresC = formatMeter(presC);
 
+            const newCalcData = {
+                rate: rate,
+                mainTotalBill: mainTotalBill,
+                billingMonth: new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+                A: {
+                    key: "A",
+                    accountName: "Agnes",
+                    serviceAddress: SERVICE_ADDRESS,
+                    prev: formattedPrevA,
+                    pres: formattedPresA,
+                    cum: Number(cuMA.toFixed(3)),
+                    total: Number(payA.toFixed(2))
+                },
+                B: {
+                    key: "B",
+                    accountName: "Ate Beth",
+                    serviceAddress: SERVICE_ADDRESS,
+                    prev: formattedPrevB,
+                    pres: formattedPresB,
+                    cum: Number(netB.toFixed(3)),
+                    total: Number(payB.toFixed(2))
+                },
+                Edna: {
+                    key: "Edna",
+                    accountName: "Edna Alvarez",
+                    serviceAddress: SERVICE_ADDRESS,
+                    prev: formattedMainPrev,
+                    pres: formattedMainPres,
+                    cum: Number(totalEdnaCuM.toFixed(3)),
+                    total: Number(payEdna.toFixed(2))
+                }
+            };
+
+            const nextInputsState = {
+                rate: rate,
+                mainPrev: formattedMainPres,
+                prevA: formattedPresA,
+                prevB: formattedPresB,
+                prevC: formattedPresC,
+                mainPres: "00000.000",
+                presA: "00000.000",
+                presB: "00000.000",
+                presC: "00000.000"
+            };
+
+            const updatedStack = [...recentCalculationsStack];
+            updatedStack.push({
+                cycleId: Date.now(),
+                cycleLabel: "Cycle",
+                calcData: newCalcData,
+                inputsSnapshot: nextInputsState
+            });
+            while (updatedStack.length > MAX_ACTIVE_CYCLES) {
+                updatedStack.shift();
+            }
+            updatedStack.forEach((item, idx) => {
+                item.cycleLabel = `Cycle ${idx + 1}`;
+            });
+
             document.getElementById('syncStatus').innerText = "Nagse-save sa Cloud...";
             let timeStampNow = new Date().toLocaleString('fil-PH');
 
             try {
                 await setDoc(doc(db, "water_system", "current_readings"), {
-                    mainPrev: formattedMainPres,
-                    prevA: formattedPresA,
-                    prevB: formattedPresB,
-                    prevC: formattedPresC,
-                    mainPres: "",
-                    presA: "",
-                    presB: "",
-                    presC: "",
+                    ...nextInputsState,
+                    lastCalculation: newCalcData,
+                    recentCalculations: updatedStack,
                     updatedAt: timeStampNow
                 });
 
@@ -327,7 +523,7 @@
                     timestamp: Date.now(),
                     dateString: timeStampNow,
                     rate: rate,
-                    mainTotalBill: (mainTotalCuM * rate),
+                    mainTotalBill: mainTotalBill,
                     readings: {
                         main: { prev: formattedMainPrev, pres: formattedMainPres, cum: mainTotalCuM },
                         subA: { name: "Agnes", prev: formattedPrevA, pres: formattedPresA, cum: cuMA, pay: payA },
@@ -337,70 +533,16 @@
                     }
                 });
 
+                recentCalculationsStack = updatedStack;
+                selectedCycleIndex = recentCalculationsStack.length - 1;
+                renderCycleTabs();
                 document.getElementById('syncStatus').innerText = "✔ Tagumpay na na-sync at na-record sa Cloud History!";
             } catch (error) {
                 console.error("Error saving to cloud:", error);
                 document.getElementById('syncStatus').innerText = "⚠ Nabigong i-save sa Cloud.";
             }
 
-            calculatedData = {
-                rate: rate,
-                billingMonth: new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
-                A: {
-                    key: "A",
-                    accountName: "Agnes",
-                    serviceAddress: SERVICE_ADDRESS,
-                    prev: formattedPrevA,
-                    pres: formattedPresA,
-                    cum: cuMA,
-                    total: payA
-                },
-                B: {
-                    key: "B",
-                    accountName: "Ate Beth",
-                    serviceAddress: SERVICE_ADDRESS,
-                    prev: formattedPrevB,
-                    pres: formattedPresB,
-                    cum: netB,
-                    total: payB
-                },
-                Edna: {
-                    key: "Edna",
-                    accountName: "Edna Alvarez",
-                    serviceAddress: SERVICE_ADDRESS,
-                    prev: formattedMainPrev,
-                    pres: formattedMainPres,
-                    cum: totalEdnaCuM,
-                    total: payEdna
-                }
-            };
-
-            document.getElementById('displayRate').innerText = "₱" + rate.toFixed(2);
-            document.getElementById('totalBill').value = (mainTotalCuM * rate).toFixed(2);
-
-            let html = `
-                <tr>
-                    <td><strong>Agnes</strong></td>
-                    <td>${cuMA.toFixed(3)} cu.m.</td>
-                    <td><strong>₱${payA.toFixed(2)}</strong></td>
-                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('A')">Save Receipt (.PNG)</button></td>
-                </tr>
-                <tr>
-                    <td><strong>Ate Beth</strong></td>
-                    <td>${netB.toFixed(3)} cu.m.</td>
-                    <td><strong>₱${payB.toFixed(2)}</strong></td>
-                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('B')">Save Receipt (.PNG)</button></td>
-                </tr>
-                <tr style="background-color: #e2f0d9;">
-                    <td><strong>Edna Alvarez</strong></td>
-                    <td><strong>${totalEdnaCuM.toFixed(3)} cu.m.</strong></td>
-                    <td><strong>₱${payEdna.toFixed(2)}</strong></td>
-                    <td><button type="button" class="btn-receipt" onclick="saveReceiptImage('Edna')">Save Receipt (.PNG)</button></td>
-                </tr>
-            `;
-
-            document.getElementById('tableBody').innerHTML = html;
-            document.getElementById('resultBox').style.display = 'block';
+            renderCalculationResultUI(newCalcData);
         };
 
         function buildReceiptHTML(key) {
@@ -450,7 +592,7 @@
                         <tr>
                             <td style="text-align:left; font-weight:bold;">${item.pres}</td>
                             <td style="text-align:center; font-weight:bold;">${item.prev}</td>
-                            <td style="text-align:right; font-weight:bold;">${item.cum.toFixed(3)} cu. m.</td>
+                            <td style="text-align:right; font-weight:bold;">${Number(item.cum).toFixed(3)} cu. m.</td>
                         </tr>
                     </tbody>
                 </table>
@@ -469,7 +611,7 @@
 
                 <div class="rcpt-total-box">
                     <span>TOTAL AMOUNT</span>
-                    <span>₱${item.total.toFixed(2)}</span>
+                    <span>₱${Number(item.total).toFixed(2)}</span>
                 </div>
                 <div class="rcpt-footer-note">DEVELOPER: Franklin Nesperos</div>
             `;
@@ -487,10 +629,34 @@
             receiptElement.style.left = '0';
             receiptElement.style.top = '0';
 
-            html2canvas(receiptElement, { scale: 2 }).then(canvas => {
+            html2canvas(receiptElement, { scale: 2, backgroundColor: "#ffffff" }).then(canvas => {
                 receiptElement.style.left = '-9999px';
                 let link = document.createElement('a');
                 link.download = `Resibo_${item.accountName.replace(/\s+/g, '_')}.png`;
+                link.href = canvas.toDataURL('image/png');
+                link.click();
+            });
+        };
+
+        window.saveAllThreeReceiptsA4Png = function() {
+            if (!calculatedData.A || !calculatedData.B || !calculatedData.Edna) {
+                alert("Paki-kumpyutin muna ang bill bago i-save ang A4 receipts.");
+                return;
+            }
+
+            document.getElementById('a4SlotA').innerHTML = buildReceiptHTML('A');
+            document.getElementById('a4SlotB').innerHTML = buildReceiptHTML('B');
+            document.getElementById('a4SlotEdna').innerHTML = buildReceiptHTML('Edna');
+
+            const a4CaptureEl = document.getElementById('a4ReceiptCapture');
+            a4CaptureEl.style.left = '0';
+            a4CaptureEl.style.top = '0';
+
+            html2canvas(a4CaptureEl, { scale: 2, backgroundColor: "#ffffff" }).then(canvas => {
+                a4CaptureEl.style.left = '-9999px';
+                const dateStamp = new Date().toISOString().slice(0, 10);
+                const link = document.createElement('a');
+                link.download = `Resibo_All3_A4_${dateStamp}.png`;
                 link.href = canvas.toDataURL('image/png');
                 link.click();
             });
@@ -530,8 +696,8 @@
                 reportContent += `[ ${idx + 1} ] Account Name: ${person.accountName}\n`;
                 reportContent += `    Present Reading : ${person.pres}\n`;
                 reportContent += `    Previous Reading: ${person.prev}\n`;
-                reportContent += `    Consumption Qty : ${person.cum.toFixed(3)} cu. m.\n`;
-                reportContent += `    TOTAL AMOUNT    : ₱${person.total.toFixed(2)}\n`;
+                reportContent += `    Consumption Qty : ${Number(person.cum).toFixed(3)} cu. m.\n`;
+                reportContent += `    TOTAL AMOUNT    : ₱${Number(person.total).toFixed(2)}\n`;
                 reportContent += `    Payment History :\n`;
                 if (hist.length === 0) {
                     reportContent += `      - Walang nakaraang bayad\n`;
@@ -622,7 +788,7 @@
             document.getElementById('historyModal').style.display = 'flex';
 
             try {
-                const q = query(collection(db, "reading_history"), orderBy("timestamp", "desc"), limit(24));
+                const q = query(collection(db, "reading_history"), orderBy("timestamp", "desc"), limit(MAX_ACTIVE_CYCLES));
                 const querySnapshot = await getDocs(q);
 
                 if (querySnapshot.empty) {
@@ -659,24 +825,51 @@
 
         async function executeResetData() {
             try {
-                await setDoc(doc(db, "water_system", "current_readings"), {
-                    mainPrev: "00000.994",
-                    prevA: "0209.800",
-                    prevB: "00000.000",
-                    prevC: "00000.000",
-                    mainPres: "",
-                    presA: "",
-                    presB: "",
-                    presC: "",
-                    updatedAt: new Date().toLocaleString('fil-PH')
+                const updatedStack = [...recentCalculationsStack];
+                updatedStack.pop();
+                updatedStack.forEach((item, idx) => {
+                    item.cycleLabel = `Cycle ${idx + 1}`;
                 });
-                await loadCloudReadings();
-                document.getElementById('totalBill').value = "";
-                document.getElementById('resultBox').style.display = 'none';
-                alert("Na-reset na ang kasalukuyang readings sa default values!");
+
+                const timeStampNow = new Date().toLocaleString('fil-PH');
+
+                if (updatedStack.length > 0) {
+                    const prevCycle = updatedStack[updatedStack.length - 1];
+                    const snapInputs = prevCycle.inputsSnapshot || DEFAULT_READINGS;
+
+                    await setDoc(doc(db, "water_system", "current_readings"), {
+                        ...snapInputs,
+                        lastCalculation: prevCycle.calcData,
+                        recentCalculations: updatedStack,
+                        updatedAt: timeStampNow
+                    });
+
+                    recentCalculationsStack = updatedStack;
+                    selectedCycleIndex = updatedStack.length - 1;
+                    applyInputsFromSnapshot(snapInputs);
+                    renderCycleTabs();
+                    renderCalculationResultUI(prevCycle.calcData);
+                    alert(`Na-undo ang pinakahuling reading! Bumalik sa ${prevCycle.cycleLabel}.`);
+                } else {
+                    await setDoc(doc(db, "water_system", "current_readings"), {
+                        ...DEFAULT_READINGS,
+                        lastCalculation: null,
+                        recentCalculations: [],
+                        updatedAt: timeStampNow
+                    });
+
+                    recentCalculationsStack = [];
+                    selectedCycleIndex = -1;
+                    calculatedData = {};
+                    applyInputsFromSnapshot(DEFAULT_READINGS);
+                    renderCycleTabs();
+                    document.getElementById('totalBill').value = "";
+                    document.getElementById('resultBox').style.display = 'none';
+                    alert("Na-undo na ang lahat ng na-compute at bumalik sa default values!");
+                }
             } catch (error) {
                 console.error("Error resetting:", error);
-                alert("May error sa pag-reset.");
+                alert("May error sa one-by-one reset.");
             }
         }
     </script>
@@ -734,6 +927,35 @@
             font-weight: bold;
             font-size: 0.85em;
             cursor: pointer;
+        }
+
+        .cycle-tabs-bar {
+            display: none;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 15px;
+            padding: 10px 12px;
+            background: #f1f5f9;
+            border-radius: 8px;
+            border: 1px solid #dbe2ea;
+        }
+
+        .cycle-tab-btn {
+            background: #ffffff;
+            color: #1b365d;
+            border: 1px solid #cbd5e1;
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        .cycle-tab-btn.active {
+            background: var(--primary);
+            color: #ffffff;
+            border-color: var(--primary);
         }
 
         .section-title {
@@ -848,13 +1070,25 @@
 
         .action-buttons-stack {
             display: grid;
-            grid-template-columns: 1fr 1fr;
+            grid-template-columns: repeat(3, 1fr);
             gap: 10px;
             margin-top: 14px;
         }
 
         @media (max-width: 600px) {
             .action-buttons-stack { grid-template-columns: 1fr; }
+        }
+
+        .btn-save-a4-all {
+            width: 100%;
+            background-color: #6f42c1;
+            color: white;
+            padding: 12px;
+            border: none;
+            border-radius: 8px;
+            font-size: 14px;
+            cursor: pointer;
+            font-weight: bold;
         }
 
         .btn-print-all {
@@ -1156,6 +1390,23 @@
             top: 0;
         }
 
+        /* --- OFFSCREEN A4 SHEET CAPTURE FOR SAVE ALL RECEIPTS (A4 .PNG) --- */
+        .a4-capture-hidden {
+            position: absolute;
+            left: -9999px;
+            top: 0;
+            width: 210mm;
+            min-height: 297mm;
+            box-sizing: border-box;
+            padding: 0.35in;
+            background: #ffffff;
+            display: grid;
+            grid-template-columns: repeat(2, 3in);
+            gap: 0.35in;
+            justify-content: center;
+            align-content: start;
+        }
+
         .rcpt-center { text-align: center; }
         .rcpt-bold { font-weight: bold; }
         .rcpt-title { font-size: 12.5px; font-weight: bold; letter-spacing: 0.3px; }
@@ -1231,7 +1482,8 @@
             .keypad-popup,
             .pin-modal,
             .history-modal,
-            #singleReceiptCapture {
+            #singleReceiptCapture,
+            #a4ReceiptCapture {
                 display: none !important;
             }
             #a4PrintSheet {
@@ -1255,6 +1507,8 @@
     <h2>Maynilad Water Bill Calculator</h2>
     <div class="sync-status" id="syncStatus">Kumokonekta sa Cloud Database...</div>
     <button type="button" class="btn-history-trigger" onclick="requestHistoryWithPin()">📜 TINGNAN ANG CLOUD HISTORY</button>
+
+    <div class="cycle-tabs-bar" id="cycleTabsBar"></div>
 
     <div class="section-title">1. Rates & Main Bill Info</div>
     <div class="grid-2">
@@ -1391,6 +1645,7 @@
         </table>
 
         <div class="action-buttons-stack">
+            <button type="button" class="btn-save-a4-all" onclick="saveAllThreeReceiptsA4Png()">🖼️ SAVE ALL RECEIPTS (A4 .PNG)</button>
             <button type="button" class="btn-print-all" onclick="printAllThreeReceiptsA4()">🖨️ PRINT ALL 3 RECEIPTS (1 A4 PAGE)</button>
             <button type="button" class="btn-download-all" onclick="downloadAllSystemData()">📥 DOWNLOAD ALL DATA (.TXT)</button>
         </div>
@@ -1477,6 +1732,13 @@
 
 <!-- HIDDEN SINGLE RECEIPT FOR INDIVIDUAL .PNG CAPTURE (3" x 5") -->
 <div id="singleReceiptCapture" class="receipt-box-3x5 single-capture-hidden"></div>
+
+<!-- HIDDEN A4 SHEET CONTAINING ALL 3 RECEIPTS FOR A4 .PNG DOWNLOAD -->
+<div id="a4ReceiptCapture" class="a4-capture-hidden">
+    <div id="a4SlotA" class="receipt-box-3x5"></div>
+    <div id="a4SlotB" class="receipt-box-3x5"></div>
+    <div id="a4SlotEdna" class="receipt-box-3x5"></div>
+</div>
 
 <!-- A4 PRINT SHEET CONTAINING ALL 3 RECEIPTS (3" x 5" EACH) -->
 <div id="a4PrintSheet">
