@@ -57,7 +57,32 @@
             if (payDateInput && !payDateInput.value) {
                 payDateInput.value = todayStr;
             }
+            updateSelectedBillHint();
             startCloudRealtimeSync();
+        };
+
+        window.updateSelectedBillHint = function() {
+            const hintEl = document.getElementById('selectedBillHint');
+            const selectEl = document.getElementById('payPersonSelect');
+            if (!hintEl || !selectEl) return;
+
+            const personKey = selectEl.value;
+            const currentBillItem = calculatedData && calculatedData[personKey];
+
+            if (!currentBillItem || currentBillItem.total === undefined) {
+                hintEl.innerHTML = `<span style="color:#666;">Paalala: Mag-compute muna ng bill para awtomatikong ma-detect kung <strong>PARTIAL PAYMENT</strong> o <strong>FULLY PAID</strong>.</span>`;
+                return;
+            }
+
+            const billAmount = Number(currentBillItem.total);
+            const cycleId = calculatedData.cycleId || null;
+            const existingPaid = (paymentHistoryByKey[personKey] || [])
+                .filter(p => cycleId && p.cycleId === cycleId)
+                .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            const remaining = Math.max(0, Number((billAmount - existingPaid).toFixed(2)));
+
+            hintEl.innerHTML = `Kasalukuyang Bill ni <strong>${currentBillItem.accountName}</strong>: <strong>₱${billAmount.toFixed(2)}</strong>` +
+                (existingPaid > 0 ? ` | Naibayad na: <strong>₱${existingPaid.toFixed(2)}</strong> | Natitirang Balanse: <strong>₱${remaining.toFixed(2)}</strong>` : "");
         };
 
         function applyInputsFromSnapshot(data) {
@@ -96,7 +121,7 @@
             let buttonsHtml = `<span style="font-size:12px; font-weight:bold; color:#495057;">Active Readings/Receipts (Max 3):</span>`;
             recentCalculationsStack.forEach((entry, idx) => {
                 const isActive = idx === selectedCycleIndex;
-                const label = entry.cycleLabel || `Reading #${idx + 1}`;
+                const label = entry.cycleLabel || `Cycle ${idx + 1}`;
                 buttonsHtml += `
                     <button type="button" class="cycle-tab-btn ${isActive ? 'active' : ''}" onclick="selectCycleSnapshot(${idx})">
                         ${label}
@@ -117,6 +142,7 @@
         function renderCalculationResultUI(calcObj) {
             if (!calcObj || !calcObj.A || !calcObj.B || !calcObj.Edna) {
                 document.getElementById('resultBox').style.display = 'none';
+                updateSelectedBillHint();
                 return;
             }
 
@@ -151,6 +177,7 @@
 
             document.getElementById('tableBody').innerHTML = html;
             document.getElementById('resultBox').style.display = 'block';
+            updateSelectedBillHint();
         }
 
         function startCloudRealtimeSync() {
@@ -194,6 +221,7 @@
                         renderCycleTabs();
                         document.getElementById('totalBill').value = "";
                         document.getElementById('resultBox').style.display = 'none';
+                        updateSelectedBillHint();
                     }
 
                     document.getElementById('syncStatus').innerText = "✔ Nakakonekta sa Cloud (Real-time Multi-Device Sync Active)";
@@ -202,6 +230,7 @@
                     recentCalculationsStack = [];
                     selectedCycleIndex = -1;
                     renderCycleTabs();
+                    updateSelectedBillHint();
                     document.getElementById('syncStatus').innerText = "✔ Handa na sa Cloud Database";
                 }
             }, (error) => {
@@ -226,6 +255,7 @@
                 });
 
                 renderSavedPaymentsPreview(listEl);
+                updateSelectedBillHint();
                 if (statusEl && statusEl.innerText.startsWith("⚠")) {
                     statusEl.innerText = "";
                 }
@@ -236,6 +266,20 @@
                     statusEl.innerHTML = `⚠ Hindi ma-load ang Payment History: <strong>${error.message}</strong>`;
                 }
             });
+        }
+
+        function resolvePaymentStatus(p) {
+            if (p && p.paymentStatus) return p.paymentStatus;
+            if (p && p.billedAmount !== undefined && p.billedAmount !== null) {
+                const paid = Number(p.cumulativePaid !== undefined ? p.cumulativePaid : p.amount);
+                const billed = Number(p.billedAmount);
+                return paid + 0.0001 >= billed ? "FULLY PAID" : "PARTIAL PAYMENT";
+            }
+            const currentItem = calculatedData && p && calculatedData[p.personKey];
+            if (currentItem && currentItem.total !== undefined) {
+                return Number(p.amount) + 0.0001 >= Number(currentItem.total) ? "FULLY PAID" : "PARTIAL PAYMENT";
+            }
+            return "PAID";
         }
 
         function renderSavedPaymentsPreview(listEl) {
@@ -253,7 +297,9 @@
 
             let html = "<strong>Mga Naka-save na Paid OR (Lalabas sa Resibo):</strong><ul style='margin:6px 0 0 18px; padding:0;'>";
             allRecent.forEach((p) => {
-                html += `<li><strong>${p.accountName}</strong> — OR#: <code>${p.orNumber}</code> | Petsa: ${p.payDate} | Amount: <strong>₱${Number(p.amount).toFixed(2)}</strong></li>`;
+                const statusText = resolvePaymentStatus(p);
+                const badgeClass = statusText === "PARTIAL PAYMENT" ? "badge-partial" : "badge-full";
+                html += `<li><strong>${p.accountName}</strong> — OR#: <code>${p.orNumber}</code> | Petsa: ${p.payDate} | Amount: <strong>₱${Number(p.amount).toFixed(2)}</strong> <span class="pay-badge ${badgeClass}">${statusText}</span></li>`;
             });
             html += "</ul>";
             listEl.innerHTML = html;
@@ -290,13 +336,32 @@
                 Edna: "Edna Alvarez"
             };
 
+            const currentBillItem = calculatedData && calculatedData[personKey];
+            const cycleId = (calculatedData && calculatedData.cycleId) || null;
+            let billedAmount = null;
+            let cumulativePaid = payAmount;
+            let paymentStatus = "FULLY PAID";
+
+            if (currentBillItem && currentBillItem.total !== undefined) {
+                billedAmount = Number(currentBillItem.total);
+                const priorPaidInCycle = (paymentHistoryByKey[personKey] || [])
+                    .filter(p => cycleId && p.cycleId === cycleId)
+                    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+                cumulativePaid = Number((priorPaidInCycle + payAmount).toFixed(2));
+                paymentStatus = cumulativePaid + 0.0001 >= billedAmount ? "FULLY PAID" : "PARTIAL PAYMENT";
+            }
+
             const orNumber = generateReceiptNumber(personKey);
             const recordObj = {
                 personKey: personKey,
                 accountName: personNames[personKey],
                 orNumber: orNumber,
                 payDate: payDate,
-                amount: payAmount,
+                amount: Number(payAmount.toFixed(2)),
+                billedAmount: billedAmount,
+                cumulativePaid: cumulativePaid,
+                paymentStatus: paymentStatus,
+                cycleId: cycleId,
                 timestamp: Date.now()
             };
 
@@ -306,7 +371,8 @@
             try {
                 await addDoc(collection(db, "payment_records"), recordObj);
                 document.getElementById('payAmountInput').value = "";
-                statusEl.innerHTML = `✔ Na-save na ang bayad para kay <strong>${recordObj.accountName}</strong> | Auto OR#: <strong>${orNumber}</strong> (${payDate} - ₱${payAmount.toFixed(2)}).`;
+                const badgeClass = paymentStatus === "PARTIAL PAYMENT" ? "badge-partial" : "badge-full";
+                statusEl.innerHTML = `✔ Na-save na ang bayad para kay <strong>${recordObj.accountName}</strong> | Auto OR#: <strong>${orNumber}</strong> (${payDate} - ₱${payAmount.toFixed(2)}) <span class="pay-badge ${badgeClass}">${paymentStatus}</span>.`;
             } catch (error) {
                 console.error("Error saving payment:", error);
                 statusEl.innerText = "⚠ May error sa pag-save ng Paid record.";
@@ -423,7 +489,7 @@
             let cuMC = presC - prevC;
             if (cuMC < 0) cuMC = 0;
 
-            // Bagong system para kay Ate Beth (Sub-meter B):
+            // Sub-meter B (Ate Beth):
             // Ibinabawas ang present reading ng Sub-meter C sa present reading ng Sub-meter B (presB - presC)
             // at HINDI ibinabawas ang previous reading ng Sub-meter B sa present reading niya.
             // Ang aktwal na sub-meter readings (prevB at presB) ang nakalagay sa resibo.
@@ -449,7 +515,9 @@
             let formattedPrevC = formatMeter(prevC);
             let formattedPresC = formatMeter(presC);
 
+            const cycleId = Date.now();
             const newCalcData = {
+                cycleId: cycleId,
                 rate: rate,
                 mainTotalBill: mainTotalBill,
                 billingMonth: new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
@@ -496,7 +564,7 @@
 
             const updatedStack = [...recentCalculationsStack];
             updatedStack.push({
-                cycleId: Date.now(),
+                cycleId: cycleId,
                 cycleLabel: "Cycle",
                 calcData: newCalcData,
                 inputsSnapshot: nextInputsState
@@ -561,9 +629,10 @@
                 `;
             } else {
                 historyRows.slice(0, 3).forEach((entry) => {
+                    const statusText = resolvePaymentStatus(entry);
                     historyTbodyHtml += `
                         <tr>
-                            <td style="text-align:left;">${Number(entry.amount).toFixed(2)}</td>
+                            <td style="text-align:left;">₱${Number(entry.amount).toFixed(2)}<br><span class="rcpt-status-tag">[${statusText}]</span></td>
                             <td style="text-align:center;">${entry.orNumber}</td>
                             <td style="text-align:right;">${entry.payDate}</td>
                         </tr>
@@ -601,7 +670,7 @@
                 <table class="rcpt-table">
                     <thead>
                         <tr>
-                            <th style="text-align:left;">Total Amount</th>
+                            <th style="text-align:left;">Total Amount / Status</th>
                             <th style="text-align:center;">Official Receipt</th>
                             <th style="text-align:right;">Date</th>
                         </tr>
@@ -703,7 +772,8 @@
                     reportContent += `      - Walang nakaraang bayad\n`;
                 } else {
                     hist.slice(0, 3).forEach(h => {
-                        reportContent += `      - Amount: ₱${Number(h.amount).toFixed(2)} | OR#: ${h.orNumber} | Date: ${h.payDate}\n`;
+                        const statusText = resolvePaymentStatus(h);
+                        reportContent += `      - Amount: ₱${Number(h.amount).toFixed(2)} (${statusText}) | OR#: ${h.orNumber} | Date: ${h.payDate}\n`;
                     });
                 }
                 reportContent += `\n`;
@@ -865,6 +935,7 @@
                     renderCycleTabs();
                     document.getElementById('totalBill').value = "";
                     document.getElementById('resultBox').style.display = 'none';
+                    updateSelectedBillHint();
                     alert("Na-undo na ang lahat ng na-compute at bumalik sa default values!");
                 }
             } catch (error) {
@@ -1024,6 +1095,28 @@
         .paid-logger-card {
             background: #f0f7ff;
             border-color: #b8daff;
+        }
+
+        .pay-badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: bold;
+            margin-left: 4px;
+            letter-spacing: 0.3px;
+        }
+
+        .badge-partial {
+            background-color: #fff3cd;
+            color: #856404;
+            border: 1px solid #ffeeba;
+        }
+
+        .badge-full {
+            background-color: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
         }
 
         .btn-save-paid {
@@ -1435,13 +1528,20 @@
             color: #111;
             border-bottom: 1px solid #222;
             padding: 2px 1px;
-            font-size: 9.5px;
+            font-size: 9px;
         }
 
         .rcpt-table td {
             border-bottom: 1px dotted #888;
             padding: 3px 1px;
-            font-size: 9.5px;
+            font-size: 9px;
+            vertical-align: top;
+        }
+
+        .rcpt-status-tag {
+            font-size: 8px;
+            font-weight: bold;
+            letter-spacing: 0.2px;
         }
 
         .rcpt-total-box {
@@ -1597,11 +1697,11 @@
 
     <!-- PAID ENTRY / AUTO OR# GENERATOR -->
     <div class="paid-logger-card">
-        <div class="section-title" style="margin-top:0;">3. Record Paid Payment (Auto OR# para sa Susunod na Resibo)</div>
+        <div class="section-title" style="margin-top:0;">3. Record Paid Payment (Auto OR# & Partial / Fully Paid Status)</div>
         <div class="grid-3">
             <div class="form-group" style="margin-bottom:0;">
                 <label>Account Name:</label>
-                <select id="payPersonSelect" class="form-control">
+                <select id="payPersonSelect" class="form-control" onchange="updateSelectedBillHint()">
                     <option value="A">Agnes</option>
                     <option value="B">Ate Beth</option>
                     <option value="Edna">Edna Alvarez</option>
@@ -1616,6 +1716,7 @@
                 <input type="number" id="payAmountInput" class="form-control" placeholder="0.00" step="0.01">
             </div>
         </div>
+        <div id="selectedBillHint" style="margin-top:8px; font-size:0.85em; color:#004085;"></div>
         <div style="margin-top: 12px;">
             <button type="button" class="btn-save-paid" onclick="recordPaidEntry()">✔ SAVE PAID & GENERATE OR#</button>
         </div>
