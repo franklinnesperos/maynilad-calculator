@@ -9,7 +9,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
         import {
-            getFirestore, doc, setDoc, collection, addDoc, getDocs, query, orderBy, limit, onSnapshot
+            getFirestore, doc, setDoc, collection, addDoc, deleteDoc, getDocs, query, orderBy, limit, onSnapshot
         } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         const firebaseConfig = {
@@ -43,6 +43,7 @@
         let recentCalculationsStack = [];
         let selectedCycleIndex = -1;
         let paymentHistoryByKey = { A: [], B: [], Edna: [] };
+        let allPaymentDocs = [];
         let activeInput = null;
         let isRateInput = false;
         let rawDigits = "00000000";
@@ -285,11 +286,14 @@
                 const statusEl = document.getElementById('paymentRecordStatus');
                 const listEl = document.getElementById('savedPaymentsPreview');
                 paymentHistoryByKey = { A: [], B: [], Edna: [] };
+                allPaymentDocs = [];
 
                 snap.forEach((docSnap) => {
                     const p = docSnap.data();
                     if (p && p.personKey && paymentHistoryByKey[p.personKey]) {
-                        paymentHistoryByKey[p.personKey].push(p);
+                        const itemWithId = { id: docSnap.id, ...p };
+                        paymentHistoryByKey[p.personKey].push(itemWithId);
+                        allPaymentDocs.push(itemWithId);
                     }
                 });
 
@@ -297,8 +301,15 @@
                     paymentHistoryByKey[k].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
                 });
 
+                allPaymentDocs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
                 renderSavedPaymentsPreview(listEl);
                 refreshCustomerPaymentLockState();
+
+                if (document.getElementById('clearPaymentsModal').style.display === 'flex') {
+                    renderSelectablePaymentsList();
+                }
+
                 if (statusEl && statusEl.innerText.startsWith("⚠")) {
                     statusEl.innerText = "";
                 }
@@ -420,6 +431,91 @@
             } catch (error) {
                 console.error("Error saving payment:", error);
                 statusEl.innerText = "⚠ May error sa pag-save ng payment record.";
+            }
+        };
+
+        window.requestClearPaymentsWithPin = function() {
+            closeKeypad();
+            pinTargetAction = "clearPayments";
+            enteredPin = "";
+            updatePinDisplayBoxes();
+            document.getElementById('adminPinModal').style.display = 'flex';
+        };
+
+        function openClearPaymentsSelectorModal() {
+            renderSelectablePaymentsList();
+            document.getElementById('clearPaymentsModal').style.display = 'flex';
+        }
+
+        window.closeClearPaymentsModal = function() {
+            document.getElementById('clearPaymentsModal').style.display = 'none';
+        };
+
+        function renderSelectablePaymentsList() {
+            const container = document.getElementById('selectablePaymentsList');
+            const selectAllCb = document.getElementById('selectAllPaymentsCb');
+            if (!container) return;
+
+            if (selectAllCb) selectAllCb.checked = false;
+
+            if (!allPaymentDocs.length) {
+                container.innerHTML = "<p style='text-align:center; color:#666;'>Walang naka-save na payment records sa Cloud.</p>";
+                return;
+            }
+
+            let html = "";
+            allPaymentDocs.forEach((p) => {
+                const statusText = p.paymentStatus || "PAID";
+                const badgeClass = statusText === "PARTIAL PAYMENT" ? "badge-partial" : "badge-full";
+                const balText = (statusText === "PARTIAL PAYMENT" && p.balance !== undefined && p.balance !== null)
+                    ? ` | Bal: <strong>₱${Number(p.balance).toFixed(2)}</strong>`
+                    : "";
+
+                html += `
+                    <label class="selectable-pay-row">
+                        <input type="checkbox" class="pay-delete-cb" value="${p.id}">
+                        <div>
+                            <div><strong>${p.accountName}</strong> <span class="pay-badge ${badgeClass}">${statusText}</span></div>
+                            <div style="font-size:12px; color:#444;">OR#: <code>${p.orNumber}</code> | Petsa: ${p.payDate} | Amount: <strong>₱${Number(p.amount).toFixed(2)}</strong>${balText}</div>
+                        </div>
+                    </label>
+                `;
+            });
+
+            container.innerHTML = html;
+        }
+
+        window.toggleSelectAllPayments = function(sourceElem) {
+            const checkboxes = document.querySelectorAll('.pay-delete-cb');
+            checkboxes.forEach((cb) => {
+                cb.checked = sourceElem.checked;
+            });
+        };
+
+        window.deleteSelectedPayments = async function() {
+            const checkedBoxes = Array.from(document.querySelectorAll('.pay-delete-cb:checked'));
+            if (checkedBoxes.length === 0) {
+                alert("Paki-check muna ang mga payment entry na gusto mong burahin.");
+                return;
+            }
+
+            const confirmDelete = confirm(`Buburahin ang ${checkedBoxes.length} napiling payment record(s). Ituloy?`);
+            if (!confirmDelete) return;
+
+            const statusEl = document.getElementById('paymentRecordStatus');
+            if (statusEl) statusEl.innerText = "Binubura ang mga napiling payment records...";
+
+            try {
+                await Promise.all(
+                    checkedBoxes.map((cb) => deleteDoc(doc(db, "payment_records", cb.value)))
+                );
+                closeClearPaymentsModal();
+                if (statusEl) {
+                    statusEl.innerHTML = `✔ Nabura na ang <strong>${checkedBoxes.length}</strong> napiling payment record(s).`;
+                }
+            } catch (error) {
+                console.error("Error deleting selected payments:", error);
+                alert("May error sa pagbura ng napiling payments.");
             }
         };
 
@@ -897,6 +993,8 @@
                     executeResetData();
                 } else if (pinTargetAction === "history") {
                     fetchAndShowHistory();
+                } else if (pinTargetAction === "clearPayments") {
+                    openClearPaymentsSelectorModal();
                 }
             } else {
                 alert("Maling PIN! Subukan muli.");
@@ -1173,6 +1271,17 @@
             border: 1px solid #c3e6cb;
         }
 
+        .paid-actions-grid {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 10px;
+            margin-top: 12px;
+        }
+
+        @media (max-width: 600px) {
+            .paid-actions-grid { grid-template-columns: 1fr; }
+        }
+
         .btn-save-paid {
             background-color: #0275d8;
             color: #fff;
@@ -1182,6 +1291,36 @@
             font-weight: bold;
             cursor: pointer;
             width: 100%;
+        }
+
+        .btn-clear-selected {
+            background-color: #dc3545;
+            color: #fff;
+            border: none;
+            padding: 10px 14px;
+            border-radius: 6px;
+            font-weight: bold;
+            cursor: pointer;
+            width: 100%;
+        }
+
+        .selectable-pay-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 10px;
+            border: 1px solid #dee2e6;
+            border-radius: 8px;
+            margin-bottom: 8px;
+            background: #f8f9fa;
+            cursor: pointer;
+        }
+
+        .selectable-pay-row input[type="checkbox"] {
+            margin-top: 3px;
+            width: 16px;
+            height: 16px;
+            cursor: pointer;
         }
 
         .btn-group {
@@ -1791,8 +1930,9 @@
         </div>
 
         <div id="selectedBillHint" style="margin-top:8px; font-size:0.85em; color:#004085;"></div>
-        <div style="margin-top: 12px;">
+        <div class="paid-actions-grid">
             <button type="button" id="savePaidBtn" class="btn-save-paid" onclick="recordPaidEntry()">✔ SAVE PAID & GENERATE OR#</button>
+            <button type="button" class="btn-clear-selected" onclick="requestClearPaymentsWithPin()">☑️ CLEAR PAYMENT</button>
         </div>
         <div id="paymentRecordStatus" style="margin-top:8px; font-size:0.85em; color:#004085;"></div>
         <div id="savedPaymentsPreview" style="margin-top:8px; font-size:0.85em; color:#333;"></div>
@@ -1828,6 +1968,24 @@
 
     <div class="footer">
         DEVELOPER : Franklin Nesperos
+    </div>
+</div>
+
+<!-- Selective Clear Payments Modal (After PIN Verification) -->
+<div class="history-modal" id="clearPaymentsModal">
+    <div class="history-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <h3 style="margin:0; color:#dc3545;">☑️ Piliin ang Ibuburang Payment</h3>
+            <button onclick="closeClearPaymentsModal()" style="border:none; background:#6c757d; color:white; border-radius:4px; padding:4px 10px; font-weight:bold; cursor:pointer;">ISARA</button>
+        </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#e9ecef; border-radius:6px; margin-bottom:10px;">
+            <label style="margin:0; display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px;">
+                <input type="checkbox" id="selectAllPaymentsCb" onchange="toggleSelectAllPayments(this)">
+                <span>Piliin Lahat (Select All)</span>
+            </label>
+        </div>
+        <div id="selectablePaymentsList" style="max-height:45vh; overflow-y:auto; margin-bottom:12px;"></div>
+        <button type="button" class="btn-clear-selected" onclick="deleteSelectedPayments()">🗑️ BURAHIN ANG MGA NAKA-CHECK</button>
     </div>
 </div>
 
